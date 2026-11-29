@@ -321,7 +321,7 @@ echo "== Test 7: SSH posture check =="
 sed -n '/^ssh_posture_check()/,/^}/p' linux-maintain.sh > /tmp/ssh_fn.sh
 ssh_run() {  # $1 = path to sshd_config, returns combined log + report
   local rep; rep="$(mktemp)"
-  out=$(SSHD_CONFIG="$1" REPORT="$rep" bash -c '
+  out=$(SSHD_CONFIG="$1" SSHD_BIN="${SSHD_BIN_TEST:-/nonexistent/sshd}" REPORT="$rep" bash -c '
     set -Eeuo pipefail
     DRY_RUN=false
     log_step(){ :; }; log_info(){ echo "[*] $*"; }; log_ok(){ echo "[OK] $*"; }; log_warn(){ echo "[!] $*"; }
@@ -346,6 +346,33 @@ echo "$res" | grep -q "no high-risk directives flagged" \
   && ok "commented '#PermitRootLogin yes' is correctly ignored" \
   || bad "commented directive mis-handled: $res"
 rm -f "$insecure_cfg" "$hardened_cfg" "$commented_cfg"
+# sshd uses the FIRST value of a keyword: a later 'yes' must not override 'no'
+dup_cfg="$(mktemp)"; printf 'PermitRootLogin no\nPermitRootLogin yes\n' > "$dup_cfg"
+res=$(ssh_run "$dup_cfg")
+echo "$res" | grep -q "no high-risk directives flagged" \
+  && ok "first value wins for a duplicated directive (as sshd reads it)" \
+  || bad "duplicate directive mis-read: $res"
+# an insecure value set in an Include drop-in must be found
+inc_dir="$(mktemp -d)"; printf 'PermitEmptyPasswords yes\n' > "$inc_dir/50-local.conf"
+inc_cfg="$(mktemp)"; printf 'Include %s/*.conf\nPermitRootLogin no\nPermitEmptyPasswords no\n' "$inc_dir" > "$inc_cfg"
+res=$(ssh_run "$inc_cfg")
+echo "$res" | grep -q "PermitEmptyPasswords yes" \
+  && ok "insecure value in an Include drop-in is flagged (drop-in read first)" \
+  || bad "Include drop-in missed: $res"
+# directives inside a Match block are conditional and must not count globally
+match_cfg="$(mktemp)"; printf 'PermitRootLogin no\nPasswordAuthentication no\nMatch User deploy\n  PermitEmptyPasswords yes\n' > "$match_cfg"
+res=$(ssh_run "$match_cfg")
+echo "$res" | grep -q "no high-risk directives flagged" \
+  && ok "Match-block directives are not treated as global" \
+  || bad "Match block mis-handled: $res"
+# when sshd -T works, its effective view is used (stubbed daemon)
+hardened_cfg_2="$(mktemp)"; printf 'PermitRootLogin no\n' > "$hardened_cfg_2"
+stub_sshd="$(mktemp)"; printf '#!/usr/bin/env bash\necho "permitrootlogin yes"\necho "passwordauthentication no"\n' > "$stub_sshd"; chmod +x "$stub_sshd"
+res=$(SSHD_BIN_TEST="$stub_sshd" ssh_run "$hardened_cfg_2")
+echo "$res" | grep -q "sshd -T" && echo "$res" | grep -q "PermitRootLogin yes" \
+  && ok "effective config from 'sshd -T' is preferred when available" \
+  || bad "sshd -T path wrong: $res"
+rm -f "$dup_cfg" "$inc_cfg" "$inc_dir/50-local.conf" "$match_cfg" "$stub_sshd" "$hardened_cfg_2"; rmdir "$inc_dir"
 
 # ---------------------------------------------------------------------------
 # 8) Attack-surface summary: stubbed ss + systemctl, written to the report

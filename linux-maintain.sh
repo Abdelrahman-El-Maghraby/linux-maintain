@@ -527,6 +527,12 @@ attack_surface_summary() {
 }
 
 # --- SSH posture (read-only, passive audit of sshd_config) ------------------ #
+# Reads the configuration sshd actually applies. Preferred source: `sshd -T`
+# (the daemon's own resolved view, defaults included). Fallback when sshd is
+# missing or refuses (e.g. not root, no host keys): parse the file the way
+# sshd does - the FIRST value of a keyword wins, Include files are followed in
+# place (sorted glob, relative to /etc/ssh), and conditional Match blocks are
+# skipped. Never modifies anything.
 ssh_posture_check() {
   log_step "SSH security posture (passive audit of sshd_config)"
   local cfg="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
@@ -537,12 +543,43 @@ ssh_posture_check() {
     log_info "${cfg} not present/readable; skipping SSH posture check."
     return 0
   fi
-  _ssh_eff() {  # last uncommented value of a directive (case-insensitive)
-    grep -iE "^[[:space:]]*$1[[:space:]]+" "$cfg" 2>/dev/null | tail -n1 | awk '{print $2}' || true
+  _ssh_flatten() {  # $1 = file, $2 = depth; prints "keyword value" lines in read order
+    local f="$1" depth="${2:-0}" line kw val pat inc
+    (( depth > 8 )) && return 0
+    [[ -r $f ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      [[ -z $line || $line == \#* ]] && continue
+      kw="${line%%[[:space:]=]*}"
+      val="${line:${#kw}}"; val="${val#"${val%%[![:space:]=]*}"}"
+      kw="${kw,,}"
+      [[ $kw == match ]] && return 0
+      if [[ $kw == include ]]; then
+        for pat in $val; do
+          [[ $pat == /* ]] || pat="/etc/ssh/${pat}"
+          for inc in $pat; do
+            if [[ -f $inc ]]; then _ssh_flatten "$inc" $((depth + 1)); fi
+          done
+        done
+        continue
+      fi
+      printf '%s %s\n' "$kw" "${val%%[[:space:]]*}"
+    done < "$f"
+  }
+  local effective src sshd_bin="${SSHD_BIN:-$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)}"
+  if [[ -x $sshd_bin ]] && effective="$("$sshd_bin" -T -f "$cfg" 2>/dev/null)" && [[ -n $effective ]]; then
+    src="effective configuration from 'sshd -T'"
+  else
+    effective="$(_ssh_flatten "$cfg" 0)"
+    src="parsed ${cfg} (first value wins, Include followed, Match blocks skipped)"
+  fi
+  _ssh_eff() {  # effective value of a directive (keyword is case-insensitive)
+    printf '%s\n' "$effective" | awk -v k="${1,,}" 'tolower($1) == k { print $2; exit }'
   }
   local proot ppass pempty px11
   proot="$(_ssh_eff PermitRootLogin)";   ppass="$(_ssh_eff PasswordAuthentication)"
   pempty="$(_ssh_eff PermitEmptyPasswords)"; px11="$(_ssh_eff X11Forwarding)"
+  sec_append "  Source                 : ${src}"
   sec_append "  PermitRootLogin        : ${proot:-(unset; default prohibit-password)}"
   sec_append "  PasswordAuthentication : ${ppass:-(unset; default yes)}"
   sec_append "  PermitEmptyPasswords   : ${pempty:-(unset; default no)}"

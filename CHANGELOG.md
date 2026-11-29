@@ -3,6 +3,19 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versioning follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **SSH posture check reads the configuration sshd actually applies.** It
+  previously took the *last* value of each directive from
+  `/etc/ssh/sshd_config` only. OpenSSH uses the *first* value, and Debian and
+  Ubuntu set many values in `/etc/ssh/sshd_config.d/*.conf`, so the report
+  could miss an insecure setting or flag one that was not in effect. The check
+  now prefers `sshd -T` (the daemon's resolved view) and otherwise parses the
+  files the way sshd does: first value wins, `Include` files are followed in
+  place, and `Match` blocks are not treated as global. The report states which
+  source it used. Still read-only. Four new test assertions cover it.
+
 ## [3.2.0] — 2026-06-18
 
 Backward-compatible feature release focused on rollback safety, deeper cleanup,

@@ -27,6 +27,7 @@ Version 3.2.0 adds opt-in **pre-upgrade snapshots** (a guaranteed rollback path)
 - [⏰ Automating safe maintenance (systemd timer)](#-automating-safe-maintenance-systemd-timer)
 - [🔔 Failure alerts (Discord / Telegram)](#-failure-alerts-discord--telegram)
 - [🔒 Safety model](#-safety-model)
+- [❓ Questions reviewers ask](#-questions-reviewers-ask)
 - [🚨 Disclaimer](#-disclaimer)
 - [🧪 Testing](#-testing)
 - [🤝 Contributing](#-contributing)
@@ -90,7 +91,7 @@ Plus **failure alerts**: if an unattended run exits non-zero after pre-flight (e
 ### Security visibility *(new in 3.2.0)*
 - **Privilege-escalation audit** (`--audit-perms`, read-only): scans for SUID/SGID binaries and world-writable files / non-sticky world-writable directories, and flags any SUID/SGID binary sitting in an unusual writable location (`/tmp`, `/home`, `/var/tmp`, …).
 - **Attack-surface summary** (always, read-only): listening sockets (`ss -tulpn`, `netstat` fallback) and failed units (`systemctl --failed`) are appended to the report.
-- **SSH posture check** (always, read-only): a passive audit of `sshd_config` that warns on `PermitRootLogin yes`, `PermitEmptyPasswords yes`, and password authentication — it never edits the file.
+- **SSH posture check** (always, read-only): a passive audit of the *effective* SSH configuration (`sshd -T` when available, otherwise first-value-wins parsing that follows `Include` drop-ins) that warns on `PermitRootLogin yes`, `PermitEmptyPasswords yes`, and password authentication — it never edits the file.
 
 The two always-on checks add a security section to every system report; `--audit-perms` adds the heavier filesystem scan on demand.
 
@@ -296,13 +297,62 @@ Add `EnvironmentFile=-/etc/linux-maintain.env` to the `[Service]` block, then `s
 - `--snapshot` is fail-closed: if a snapshot is requested but no tool works, the run aborts **before** any package change rather than upgrading without a rollback path.
 - `--clean-docker` never prunes volumes; volume deletion is a separate, explicit `--clean-docker-volumes`. The SSH posture check is passive and never edits `sshd_config`.
 
+## ❓ Questions reviewers ask
+
+### 1. Which SUID binaries are the most dangerous, and how do you tell a normal one from a suspicious one?
+
+A SUID binary runs with its owner's privileges, usually root. It becomes a privilege-escalation path when the program can be made to do something its author never intended: spawn a shell, run a command, or read or write an arbitrary file. [GTFOBins](https://gtfobins.github.io/) catalogues these. The classic examples, if they ever carry the SUID bit:
+
+| Binary | Why it's dangerous with SUID |
+|---|---|
+| `bash`, `sh` | `bash -p` keeps the elevated effective UID, which gives an instant root shell |
+| `find` | `find . -exec /bin/sh -p \;` runs a shell as the owner |
+| `vim`, `less`, `more` | Shell escapes (`:!sh`, `!sh`) and arbitrary file read or write |
+| `python`, `perl` | Reset the UID and `exec` a shell in one line |
+| `cp`, `tar`, `env` | Overwrite `/etc/passwd` or `sudoers`, or run a program with the inherited privileges |
+
+On a clean Debian or Ubuntu system none of these are SUID. Normal SUID binaries are a short, well-known list: `passwd`, `su`, `sudo`, `mount`, `umount`, `chsh`, `newgrp`, `gpasswd`, plus a few helpers such as `pkexec` and `dbus-daemon-launch-helper`.
+
+**Telling normal from suspicious** comes down to four questions:
+
+1. **Location.** SUID or SGID in `/tmp`, `/var/tmp`, `/dev/shm`, `/home`, `/root`, `/srv`, `/mnt` or `/media` is almost never legitimate. `--audit-perms` flags these automatically.
+2. **Ownership.** Does a package own the file (`dpkg -S /path`), and does it still match the packaged checksum (`dpkg --verify`, `debsums -c`)? An unowned or modified SUID binary is a red flag.
+3. **Baseline.** Compare the full SUID/SGID list with a known-good install of the same release. `--audit-perms` writes the complete list to the report, so two runs can be diffed.
+4. **Context.** A recent modification time, an owner that isn't root, or a binary that appears on GTFOBins deserves immediate review.
+
+What the tool does today: it lists every SUID/SGID file under the standard system paths (`-xdev`, one filesystem each), flags those in unusual writable locations, and reports world-writable files and world-writable directories that lack the sticky bit. Package-ownership verification and GTFOBins matching are the natural next additions.
+
+### 2. Why `--dry-run` and backups, and which SSH setting is most likely to lock you out of a server?
+
+On a production server a maintenance mistake isn't a bug report. It's an outage, and sometimes it costs you your only way back in. So the tool is designed around three rules:
+
+- **Preview first.** `--dry-run` prints every command and changes nothing. Aggressive repairs are opt-in flags you can rehearse before running them for real.
+- **Every change has an undo.** Each file is backed up to `<file>.bak_<timestamp>` before it's touched. `--backup-etc` archives `/etc` first, and `--snapshot` is fail-closed: if no snapshot tool works, the run stops **before** any package change.
+- **Stop at the first failure.** `set -Eeuo pipefail` with an `ERR` trap stops at the exact failing line instead of continuing on a half-changed system, and the alert hook reports it.
+
+**The SSH settings that cause lockouts:**
+
+| Change | How it locks you out |
+|---|---|
+| `PasswordAuthentication no` | Applied before a working key is in `authorized_keys`, or while that file has the wrong ownership or permissions (`StrictModes`) |
+| `PermitRootLogin no` | Applied when root is the only account that can log in or use `sudo` |
+| New `Port` | sshd moves to a port that the firewall (`ufw`, `nftables`, a cloud security group) still blocks |
+| `AllowUsers` / `AllowGroups` | A typo or a missing group silently excludes every administrator |
+| Any syntax error | `sshd` fails to start on the next restart |
+
+The safe procedure: validate with `sshd -t`, then **reload** instead of restarting so existing sessions survive. Test a new login from a second terminal while the first session stays open, and keep console or out-of-band access available.
+
+That risk is exactly why this tool **audits SSH but never edits `sshd_config`**. It reports `PermitRootLogin yes`, `PermitEmptyPasswords yes` and password authentication, and leaves the change to an administrator holding an open session.
+
+**How the audit reads SSH settings:** it uses the configuration sshd actually applies. When possible it asks the daemon itself (`sshd -T`). Otherwise it reads the files the way sshd does: the first value of a setting wins, `Include` drop-ins in `/etc/ssh/sshd_config.d/` are followed, and conditional `Match` blocks are not counted as global settings.
+
 ## 🚨 Disclaimer
 
 This script modifies system packages and (only when explicitly asked) system configuration files. Read it before running it, rehearse aggressive options with `--dry-run`, and keep backups of anything you cannot afford to lose. It is provided as-is under the MIT licence.
 
 ## 🧪 Testing
 
-`test_behavior.sh` runs the script end-to-end inside a container with stubbed package managers (86 assertions across 13 groups). It asserts: full-session logging, no duplicated log lines, `NEEDRESTART_MODE` propagation, the disk-space abort and dry-run-warn paths, the `rc` purge, Snap/Flatpak handling, and all three TUI degradation paths (whiptail select, Cancel → classic menu, no whiptail → classic menu). The 3.2.0 additions cover: new flag parsing and menu option 6, journal-vacuum time-vs-size routing, the docker prune tiers (safe set, destructive volumes, daemon-down, absent), the SSH posture check (insecure flagged, hardened clean, commented directives ignored), the attack-surface report output, the privesc audit (planted SUID + world-writable items, running cleanly under `set -e`), the `/etc` archive (root-only tarball + dry-run preview), the snapshot paths (dry-run preview, Timeshift success, fail-closed abort), the Discord rich-embed payload (valid JSON with all required fields, even when the reason contains quotes/backslashes/newlines/UTF-8) versus Telegram plain text, an end-to-end check that a disk-guard abort fires a valid embed alert, and the full Realtek flow (idempotency skip, forced install, interactive `y`/default-`N`, unattended safe-skip, dry-run preview, the `--no-drivers` suppression (incl. overriding `--install-realtek`), the `can_prompt` TTY/`--yes` gate, and the apt-first → DKMS-source fallback with name/version parsed from the cloned `dkms.conf`). Requires root; intended for disposable environments.
+`test_behavior.sh` runs the script end-to-end inside a container with stubbed package managers (90 assertions across 13 groups). It asserts: full-session logging, no duplicated log lines, `NEEDRESTART_MODE` propagation, the disk-space abort and dry-run-warn paths, the `rc` purge, Snap/Flatpak handling, and all three TUI degradation paths (whiptail select, Cancel → classic menu, no whiptail → classic menu). The 3.2.0 additions cover: new flag parsing and menu option 6, journal-vacuum time-vs-size routing, the docker prune tiers (safe set, destructive volumes, daemon-down, absent), the SSH posture check (insecure flagged, hardened clean, commented directives ignored, first value wins, `Include` drop-ins read, `Match` blocks not global, `sshd -T` preferred), the attack-surface report output, the privesc audit (planted SUID + world-writable items, running cleanly under `set -e`), the `/etc` archive (root-only tarball + dry-run preview), the snapshot paths (dry-run preview, Timeshift success, fail-closed abort), the Discord rich-embed payload (valid JSON with all required fields, even when the reason contains quotes/backslashes/newlines/UTF-8) versus Telegram plain text, an end-to-end check that a disk-guard abort fires a valid embed alert, and the full Realtek flow (idempotency skip, forced install, interactive `y`/default-`N`, unattended safe-skip, dry-run preview, the `--no-drivers` suppression (incl. overriding `--install-realtek`), the `can_prompt` TTY/`--yes` gate, and the apt-first → DKMS-source fallback with name/version parsed from the cloned `dkms.conf`). Requires root; intended for disposable environments.
 
 ## 🤝 Contributing
 
